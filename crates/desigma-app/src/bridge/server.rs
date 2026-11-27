@@ -255,7 +255,7 @@ impl Server {
                     return Err(("415 Unsupported Media Type", "JSON required".to_string()));
                 }
                 let body: CallBody = serde_json::from_slice(&req.body).map_err(|_| ("400 Bad Request", "Invalid call request".to_string()))?;
-                if !body.name.starts_with("desigma_") || body.name.len() > 64 {
+                if !(body.name.starts_with("desigma_") || body.name.starts_with("oneship_")) || body.name.len() > 64 {
                     return Err(("400 Bad Request", "Unknown tool".to_string()));
                 }
                 self.dispatch(body)

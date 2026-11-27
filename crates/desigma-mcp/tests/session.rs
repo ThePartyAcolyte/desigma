@@ -492,3 +492,195 @@ fn combine_refuses_a_component_and_its_ancestor() {
     let refused = s.call("desigma_combine_as_variants", json!({"component_ids":[inner,outer]})).unwrap_err();
     assert!(refused.contains("ancestors"), "{refused}");
 }
+
+fn test_fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn expected_lockfile(canonical_path: &std::path::Path) -> PathBuf {
+    let hash = test_fnv1a64(canonical_path.to_string_lossy().as_bytes());
+    std::env::temp_dir().join("desigma-agent-locks").join(format!("{hash:016x}.json"))
+}
+
+#[test]
+fn file_first_handshake_lockfile_heartbeat_selection_and_save_cleanup() {
+    use std::sync::{Arc, Mutex};
+
+    let dir = Workspace::new();
+    let design_path = dir.0.join("design.desigma");
+    let mut initial = desigma_doc::Document::new("Initial");
+    let page_id = initial.add_page("Page 1");
+    fs::write(&design_path, initial.to_json().unwrap()).unwrap();
+    let canon = design_path.canonicalize().unwrap();
+    let lock_path = expected_lockfile(&canon);
+    let _ = fs::remove_file(&lock_path);
+
+    let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let calls_srv = Arc::clone(&calls);
+    let canon_srv = canon.clone();
+
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let mut buf = vec![0; 16384];
+            let n = s.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let (status, body) = if req.starts_with("GET /tok/ping") {
+                ("200 OK", json!({"ok":true,"document":"Initial","path":canon_srv}).to_string())
+            } else {
+                let body_str = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                let v: serde_json::Value = serde_json::from_str(body_str).unwrap_or_default();
+                let name = v["name"].as_str().unwrap_or("").to_string();
+                calls_srv.lock().unwrap().push(name.clone());
+                match name.as_str() {
+                    "desigma_get_document" => ("200 OK", json!({"result":{"session":"editor","path":canon_srv}}).to_string()),
+                    "oneship_flush_for_agent" => {
+                        // Simulate the editor flushing a newly added node to disk.
+                        let mut flushed = desigma_doc::Document::new("FlushedFromEditor");
+                        flushed.add_page("Page 1");
+                        fs::write(&canon_srv, flushed.to_json().unwrap()).unwrap();
+                        ("200 OK", json!({"result":{"ok":true,"flushed":true}}).to_string())
+                    }
+                    "desigma_get_selection" => ("200 OK", json!({"result":{"selection":[42]}}).to_string()),
+                    "desigma_select_nodes" => ("200 OK", json!({"result":{"selected":[42]}}).to_string()),
+                    other => ("500 Internal Server Error", json!({"error": format!("unexpected live call: {other}")}).to_string()),
+                }
+            };
+            write!(s, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        }
+    });
+
+    let discovery = write_discovery(port, "tok");
+    let mut s = Session::with_discovery(&dir.0, Some(discovery.clone())).unwrap();
+
+    let opened = s.call("desigma_open_file", json!({"path": "design.desigma"})).unwrap();
+    assert_eq!(opened["session"], "file");
+    assert_eq!(opened["path"], "design.desigma");
+    assert!(!lock_path.exists(), "lockfile is only created on first mutating call");
+
+    // First mutating call: triggers single-shot handshake, reloads flushed doc, acquires lockfile.
+    let created = s.call("desigma_create_node", json!({"parent_id": page_id.0, "kind": "rectangle", "name": "Box"})).unwrap();
+    let node_id = created["node"]["id"].clone();
+    assert_eq!(s.call("desigma_get_document", json!({})).unwrap()["name"], "FlushedFromEditor");
+    assert!(lock_path.exists(), "lockfile must exist after first mutation");
+    let lock_json: serde_json::Value = serde_json::from_slice(&fs::read(&lock_path).unwrap()).unwrap();
+    assert_eq!(lock_json["path"], canon.to_string_lossy().as_ref());
+    assert_eq!(lock_json["pid"], std::process::id());
+    assert!(lock_json["started_at"].as_u64().is_some());
+    assert!(lock_json["heartbeat_at"].as_u64().is_some());
+
+    // Subsequent mutating call: stays in Mode::File and does NOT call oneship_flush_for_agent again.
+    s.call("desigma_update_node", json!({"node_id": node_id, "name": "Box2"})).unwrap();
+    let recorded = calls.lock().unwrap().clone();
+    assert_eq!(recorded.iter().filter(|n| *n == "oneship_flush_for_agent").count(), 1);
+    assert!(!recorded.iter().any(|n| n == "desigma_create_node" || n == "desigma_update_node"));
+
+    // Selection tools still forward to the live editor.
+    assert_eq!(s.call("desigma_get_selection", json!({})).unwrap()["selection"], json!([42]));
+    assert_eq!(s.call("desigma_select_nodes", json!({"node_ids": [42]})).unwrap()["selected"], json!([42]));
+
+    // Save removes the lockfile.
+    s.call("desigma_save_file", json!({"path": "design.desigma", "overwrite": true})).unwrap();
+    assert!(!lock_path.exists(), "lockfile must be removed on save");
+
+    let _ = fs::remove_file(&discovery);
+}
+
+#[test]
+fn handshake_error_propagates_without_acquiring_lock_and_drop_cleans_up() {
+    let dir = Workspace::new();
+    let design_path = dir.0.join("collab.desigma");
+    let mut initial = desigma_doc::Document::new("CollabDoc");
+    let page_id = initial.add_page("Page 1");
+    fs::write(&design_path, initial.to_json().unwrap()).unwrap();
+    let canon = design_path.canonicalize().unwrap();
+    let lock_path = expected_lockfile(&canon);
+    let _ = fs::remove_file(&lock_path);
+
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let canon_srv = canon.clone();
+    thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let mut buf = vec![0; 8192];
+            let n = s.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let (status, body) = if req.starts_with("GET /tok/ping") {
+                ("200 OK", json!({"ok":true,"document":"CollabDoc","path":canon_srv}).to_string())
+            } else if req.contains("desigma_get_document") {
+                ("200 OK", json!({"result":{"session":"editor","path":canon_srv}}).to_string())
+            } else if req.contains("oneship_flush_for_agent") {
+                ("422 Unprocessable Entity", json!({"error":"Live collaboration session is active"}).to_string())
+            } else {
+                ("200 OK", json!({"result":{}}).to_string())
+            };
+            write!(s, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        }
+    });
+
+    let discovery = write_discovery(port, "tok");
+    {
+        let mut s = Session::with_discovery(&dir.0, Some(discovery.clone())).unwrap();
+        s.call("desigma_open_file", json!({"path": "collab.desigma"})).unwrap();
+        let err = s.call("desigma_create_node", json!({"parent_id": page_id.0, "kind": "rectangle"})).unwrap_err();
+        assert!(err.contains("Live collaboration session is active"), "{err}");
+        assert!(!lock_path.exists(), "lockfile must not be created when handshake fails");
+    }
+
+    // Now test Drop cleanup when no editor is running.
+    {
+        let mut s = Session::with_discovery(&dir.0, None).unwrap();
+        s.call("desigma_open_file", json!({"path": "collab.desigma"})).unwrap();
+        s.call("desigma_create_node", json!({"parent_id": page_id.0, "kind": "rectangle"})).unwrap();
+        assert!(lock_path.exists());
+    }
+    assert!(!lock_path.exists(), "Drop must remove owned lockfile");
+    let _ = fs::remove_file(&discovery);
+}
+
+#[test]
+fn editor_session_with_known_path_reloads_file_when_bridge_closes() {
+    let dir = Workspace::new();
+    let design_path = dir.0.join("live.desigma");
+    let mut doc = desigma_doc::Document::new("LiveOnDisk");
+    doc.add_page("Page 1");
+    fs::write(&design_path, doc.to_json().unwrap()).unwrap();
+    let canon = design_path.canonicalize().unwrap();
+
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let canon_srv = canon.clone();
+    thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let mut buf = vec![0; 8192];
+            let n = s.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = if req.starts_with("GET /tok/ping") {
+                json!({"ok":true,"document":"LiveOnDisk","path":canon_srv}).to_string()
+            } else {
+                json!({"result":{"session":"editor","path":canon_srv}}).to_string()
+            };
+            write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        }
+    });
+
+    let discovery = write_discovery(port, "tok");
+    let mut s = Session::with_discovery(&dir.0, Some(discovery.clone())).unwrap();
+    assert_eq!(s.call("desigma_get_document", json!({})).unwrap()["session"], "editor");
+
+    // Editor closes -> discovery file removed -> reloads last_editor_path into Mode::File.
+    fs::remove_file(&discovery).unwrap();
+    let doc_after = s.call("desigma_get_document", json!({})).unwrap();
+    assert_eq!(doc_after["session"], "file");
+    assert_eq!(doc_after["path"], "live.desigma");
+    assert_eq!(doc_after["name"], "LiveOnDisk");
+}

@@ -162,7 +162,7 @@ fn run_preview_json(file: &std::path::Path, requested_node: Option<u64>) -> Resu
 
     let font_report = desigma_fonts::ensure_fonts(&doc, &desigma_fonts::FontCache::new());
     for loaded in font_report.loaded {
-        desigma_export::register_font(loaded.data);
+        desigma_render::register_font(loaded.data);
     }
 
     let svg = desigma_export::export_svg(&doc, target_id, &desigma_export::SvgOptions::default());

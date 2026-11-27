@@ -142,6 +142,11 @@ struct ExportArgs {
     scale: f32,
     path: PathBuf,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FlushForAgentArgs {
+    path: PathBuf,
+}
 fn one() -> f32 {
     1.0
 }
@@ -315,6 +320,28 @@ impl App {
                 d.add_page("Page 1");
                 self.replace_document(d, None);
                 self.bridge_document(json!({}))
+            }
+            "oneship_flush_for_agent" => {
+                let a: FlushForAgentArgs = parse(args)?;
+                if self.collab.active() {
+                    return Err("Live collaboration session is active".into());
+                }
+                let req_canon = std::fs::canonicalize(&a.path).ok();
+                let open_canon = self.file_path.as_deref().and_then(|p| std::fs::canonicalize(p).ok());
+                let (Some(req_c), Some(open_c), Some(open_path)) = (req_canon, open_canon, self.file_path.clone()) else {
+                    return Ok(json!({ "flushed": false, "same_file": false }));
+                };
+                if req_c != open_c {
+                    return Ok(json!({ "flushed": false, "same_file": false }));
+                }
+                if self.edits_unsaved() {
+                    self.save(false);
+                    if self.edits_unsaved() {
+                        return Err("Failed to flush unsaved changes to disk".into());
+                    }
+                }
+                self.watch_external(&open_path);
+                Ok(json!({ "ok": true, "flushed": true }))
             }
             _ => engine::call(&mut AppHost(self), name, args),
         }

@@ -158,3 +158,73 @@ fn cloud_sync_touch_does_not_ask_about_unsaved_edits() {
     assert_eq!(s.app().doc.name, "Mine");
     assert!(!s.app().ext_watch.as_ref().unwrap().asked, "nothing changed on disk, so nothing to ask");
 }
+
+#[test]
+fn oneship_flush_for_agent_saves_dirty_file_and_updates_watch() {
+    let path = scratch("flush_agent");
+    write_doc(&path, "Initial");
+    let mut s = Sim::new();
+    s.shell.app.open_path(path.clone());
+    s.shell.app.doc.name = "UserEdited".into();
+    assert!(s.app().edits_unsaved());
+
+    let res = s
+        .shell
+        .app
+        .bridge_call("oneship_flush_for_agent", serde_json::json!({ "path": path }))
+        .expect("flush succeeds");
+    assert_eq!(res["flushed"], true);
+    assert!(!s.app().edits_unsaved());
+    let (disk_doc, _) = crate::io::load_path_noted(&path).expect("reload");
+    assert_eq!(disk_doc.name, "UserEdited");
+}
+
+#[test]
+fn agent_lock_overlay_blocks_and_reloads_immediately_on_release() {
+    fn texts(s: &Sim) -> Vec<String> {
+        s.shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+    let path = scratch("agent_lock");
+    write_doc(&path, "BeforeAgent");
+    let mut s = Sim::new();
+    s.shell.app.open_path(path.clone());
+
+    let lock_path = crate::extwatch::agent_lock_path(&path);
+    std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let payload = serde_json::json!({
+        "path": std::fs::canonicalize(&path).unwrap(),
+        "pid": std::process::id(),
+        "started_at": now,
+        "heartbeat_at": now,
+    });
+    std::fs::write(&lock_path, serde_json::to_vec(&payload).unwrap()).unwrap();
+
+    s.shell.app.agent_lock_next_check = None;
+    s.frame(vec![]);
+    s.frame(vec![]);
+    assert!(s.app().agent_lock_active);
+    assert!(texts(&s).iter().any(|t| t == "Agent is editing this design..."));
+
+    // Unlock escape hatch dismisses overlay while lockfile still exists
+    let r = s.rect_of("agent-lock-unlock");
+    s.click(r.center());
+    s.frame(vec![]);
+    assert!(s.app().agent_lock_dismissed);
+    assert!(!texts(&s).iter().any(|t| t == "Agent is editing this design..."));
+
+    // Agent writes new file and removes lockfile -> immediate reload + dismissed reset
+    write_doc(&path, "AfterAgent");
+    let _ = std::fs::remove_file(&lock_path);
+    s.shell.app.agent_lock_next_check = None;
+    s.frame(vec![]);
+    assert!(!s.app().agent_lock_active);
+    assert!(!s.app().agent_lock_dismissed);
+    assert_eq!(s.app().doc.name, "AfterAgent");
+}

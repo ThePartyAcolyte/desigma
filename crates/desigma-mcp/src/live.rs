@@ -23,6 +23,7 @@ pub struct Discovery {
 pub struct Editor {
     pub port: u16,
     pub token: String,
+    pub path: Option<PathBuf>,
 }
 #[derive(Debug)]
 pub enum Reply {
@@ -46,7 +47,7 @@ pub fn probe_at(file: &Path) -> Option<Editor> {
     if d.version != 1 {
         return None;
     }
-    let editor = Editor { port: d.port, token: d.token };
+    let editor = Editor { port: d.port, token: d.token, path: d.path };
     let (status, _) = http(&editor, "GET", "ping", &[], Duration::from_millis(300)).ok()?;
     (status == 200).then_some(editor)
 }
@@ -142,12 +143,12 @@ mod tests {
 
     #[test]
     fn forward_distinguishes_tool_errors_from_transport_and_auth_failures() {
-        let ok = Editor { port: fake_editor("tok", true), token: "tok".into() };
+        let ok = Editor { port: fake_editor("tok", true), token: "tok".into(), path: None };
         assert!(matches!(forward(&ok, "desigma_get_document", &json!({})).unwrap(), Reply::Ok(v) if v["echo"] == true));
         assert!(matches!(forward(&ok, "desigma_get_node", &json!({"node_id":7})).unwrap(), Reply::ToolError(m) if m.contains("not found")));
-        let bad = Editor { port: fake_editor("tok", false), token: "tok".into() };
+        let bad = Editor { port: fake_editor("tok", false), token: "tok".into(), path: None };
         assert!(forward(&bad, "desigma_get_document", &json!({})).unwrap_err().contains("refused"));
-        let gone = Editor { port: 1, token: "tok".into() };
+        let gone = Editor { port: 1, token: "tok".into(), path: None };
         assert!(forward(&gone, "desigma_get_document", &json!({})).is_err());
     }
 }

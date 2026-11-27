@@ -2,7 +2,7 @@
 use crate::engine::Engine;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use rmcp::{model::*, service::RequestContext, ErrorData, RoleServer, ServerHandler};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -28,6 +28,14 @@ pub struct Session {
     probe_miss: Option<(SystemTime, u64, Instant)>,
     /// The `.desigma` file this session was opened from or last saved to, if any.
     path: Option<PathBuf>,
+    /// Last known `.desigma` file path open in the editor (if any), used to reload into
+    /// `Mode::File` if the editor closes mid-session.
+    last_editor_path: Option<PathBuf>,
+    /// File-first mode: when true, file-backed sessions stay in `Mode::File` even when
+    /// the editor bridge is active.
+    file_first: bool,
+    /// Active per-file agent lock held by this `Session`: `(lockfile_path, canonical_target_path, started_at)`.
+    active_lock: Option<(PathBuf, PathBuf, u64)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -68,9 +76,70 @@ fn parse<T: serde::de::DeserializeOwned>(args: Value) -> Result<T, String> {
     serde_json::from_value(args).map_err(|e| format!("Invalid arguments: {e}"))
 }
 
+#[derive(Serialize, Deserialize)]
+struct AgentLock {
+    path: String,
+    pid: u32,
+    started_at: u64,
+    heartbeat_at: u64,
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn lock_dir() -> PathBuf {
+    std::env::temp_dir().join("desigma-agent-locks")
+}
+
+fn lockfile_path(canonical_path: &Path) -> PathBuf {
+    let hash = fnv1a64(canonical_path.to_string_lossy().as_bytes());
+    lock_dir().join(format!("{hash:016x}.json"))
+}
+
+fn unix_secs() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+fn write_lockfile(lock_path: &Path, payload: &AgentLock) -> Result<(), String> {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = lock_path.parent().ok_or("Agent lockfile missing parent directory")?;
+    fs::create_dir_all(dir).map_err(|e| format!("Cannot create agent lock directory: {e}"))?;
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{}.{seq}.tmp", std::process::id()));
+    let bytes = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+    fs::write(&tmp, &bytes).map_err(|e| format!("Cannot write agent lockfile: {e}"))?;
+    fs::rename(&tmp, lock_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("Cannot place agent lockfile: {e}")
+    })?;
+    Ok(())
+}
+
+fn env_file_first(default: bool) -> bool {
+    match std::env::var("DESIGMA_MCP_FILE_FIRST").ok().as_deref() {
+        Some("1" | "true" | "TRUE") => true,
+        Some("0" | "false" | "FALSE") => false,
+        _ => default,
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.release_lock();
+    }
+}
+
 impl Session {
     pub fn new(root: &Path) -> Result<Self, String> {
-        Self::with_discovery(root, crate::live::discovery_path())
+        let mut s = Self::with_discovery(root, crate::live::discovery_path())?;
+        s.file_first = env_file_first(true);
+        Ok(s)
     }
 
     /// Like `new`, but with an explicit discovery path (`None` = never probe
@@ -81,7 +150,18 @@ impl Session {
         if !root.is_dir() {
             return Err(format!("Workspace {} must be a directory", root.display()));
         }
-        Ok(Self { engine: Engine::default(), root, dirty: false, discovery, mode: None, probe_miss: None, path: None })
+        Ok(Self {
+            engine: Engine::default(),
+            root,
+            dirty: false,
+            discovery,
+            mode: None,
+            probe_miss: None,
+            path: None,
+            last_editor_path: None,
+            file_first: env_file_first(false),
+            active_lock: None,
+        })
     }
 
     /// Probe the editor bridge, with a short negative cache for an unchanged stale
@@ -99,6 +179,9 @@ impl Session {
         match crate::live::probe_at(&path) {
             Some(editor) => {
                 self.probe_miss = None;
+                if let Some(ref p) = editor.path {
+                    self.record_editor_path(p);
+                }
                 Some(editor)
             }
             None => {
@@ -106,6 +189,68 @@ impl Session {
                 None
             }
         }
+    }
+
+    fn record_editor_path(&mut self, p: &Path) {
+        if let Ok(canon) = p.canonicalize() {
+            if canon.starts_with(&self.root) && canon.extension().is_some_and(|x| x == "desigma") && canon.is_file() {
+                self.last_editor_path = Some(canon);
+            }
+        }
+    }
+
+    fn release_lock(&mut self) {
+        let Some((lock_path, _, _)) = self.active_lock.take() else { return };
+        let my_pid = std::process::id();
+        if let Ok(bytes) = fs::read(&lock_path) {
+            if let Ok(lock) = serde_json::from_slice::<AgentLock>(&bytes) {
+                if lock.pid == my_pid {
+                    let _ = fs::remove_file(&lock_path);
+                }
+            }
+        }
+    }
+
+    fn ensure_lock_and_handshake(&mut self, editor: Option<&crate::live::Editor>) -> Result<(), String> {
+        let Some(ref file_path) = self.path.clone() else {
+            return Ok(());
+        };
+        let canon = file_path.canonicalize().unwrap_or_else(|_| file_path.clone());
+        if let Some((ref lock_path, ref locked_target, started_at)) = self.active_lock {
+            if locked_target == &canon {
+                let payload = AgentLock { path: canon.to_string_lossy().into_owned(), pid: std::process::id(), started_at, heartbeat_at: unix_secs() };
+                return write_lockfile(lock_path, &payload);
+            }
+        }
+        self.release_lock();
+        if let Some(ed) = editor {
+            let doc_val = match crate::live::forward(ed, "desigma_get_document", &json!({})) {
+                Ok(crate::live::Reply::Ok(v)) => v,
+                Ok(crate::live::Reply::ToolError(m)) => return Err(m),
+                Err(e) => return Err(e),
+            };
+            let matches_open =
+                doc_val.get("path").and_then(Value::as_str).and_then(|s| Path::new(s).canonicalize().ok()).is_some_and(|ed_canon| ed_canon == canon);
+            if matches_open {
+                match crate::live::forward(ed, "oneship_flush_for_agent", &json!({ "path": canon.to_string_lossy() })) {
+                    Ok(crate::live::Reply::Ok(_)) => {
+                        let doc = desigma_library::load_external(&canon).map_err(|e| format!("Cannot reload flushed design: {e}"))?;
+                        crate::engine::validate_document(&doc)?;
+                        self.engine = Engine::default();
+                        self.engine.doc = doc;
+                        self.dirty = false;
+                    }
+                    Ok(crate::live::Reply::ToolError(m)) => return Err(m),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        let now = unix_secs();
+        let lock_path = lockfile_path(&canon);
+        let payload = AgentLock { path: canon.to_string_lossy().into_owned(), pid: std::process::id(), started_at: now, heartbeat_at: now };
+        write_lockfile(&lock_path, &payload)?;
+        self.active_lock = Some((lock_path, canon, now));
+        Ok(())
     }
 
     /// Refusal shared by every path check: it names the path that was resolved
@@ -283,24 +428,44 @@ impl Session {
             args = self.inline_image(args, false)?;
         }
         let editor = self.probe_editor();
-        match (self.mode, editor) {
-            (Some(Mode::Editor), None) => {
-                // Editor was closed or bridge disabled: fall back cleanly to an isolated file session.
-                self.mode = Some(Mode::File);
-                self.dirty = false;
-                self.path = None;
+        if matches!(name, "desigma_get_selection" | "desigma_select_nodes") {
+            if let Some(ref ed) = editor {
+                if self.mode == Some(Mode::File) && (self.file_first || !self.dirty) {
+                    return self.call_live(ed, name, args);
+                }
             }
-            (Some(Mode::File), Some(_)) if self.dirty && name != "desigma_save_file" => {
-                return Err(
-                    "An editor appeared while this file session has unsaved edits: save them with desigma_save_file first, or restart desigma-mcp".into()
-                )
+        }
+        let open_locally = name == "desigma_open_file";
+        if !open_locally {
+            match (self.mode, editor.as_ref()) {
+                (Some(Mode::Editor), None) => {
+                    if let Some(path) = self.last_editor_path.clone() {
+                        let doc =
+                            desigma_library::load_external(&path).map_err(|e| format!("Editor bridge is off and cannot reload {}: {e}", path.display()))?;
+                        crate::engine::validate_document(&doc)?;
+                        self.engine = Engine::default();
+                        self.engine.doc = doc;
+                        self.mode = Some(Mode::File);
+                        self.dirty = false;
+                        self.path = Some(path);
+                        self.file_first = true;
+                    } else {
+                        return Err("Editor bridge is off and no file path is known to fall back to".into());
+                    }
+                }
+                (Some(Mode::File), Some(_)) if self.file_first => {}
+                (Some(Mode::File), Some(_)) if self.dirty && name != "desigma_save_file" => {
+                    return Err(
+                        "An editor appeared while this file session has unsaved edits: save them with desigma_save_file first, or restart desigma-mcp".into()
+                    )
+                }
+                (Some(Mode::File), Some(_)) if self.dirty => {}
+                (_, Some(ed)) => {
+                    self.mode = Some(Mode::Editor);
+                    return self.call_live(ed, name, args);
+                }
+                (_, None) => self.mode = Some(Mode::File),
             }
-            (Some(Mode::File), Some(_)) if self.dirty => {}
-            (_, Some(editor)) => {
-                self.mode = Some(Mode::Editor);
-                return self.call_live(&editor, name, args);
-            }
-            (_, None) => self.mode = Some(Mode::File),
         }
         match name {
             "desigma_get_document" => self.document(args),
@@ -316,8 +481,11 @@ impl Session {
                 }
                 let doc = desigma_library::load_external(&path).map_err(|e| format!("Cannot import design: {e}"))?;
                 crate::engine::validate_document(&doc)?;
+                self.release_lock();
                 self.engine = Engine::default();
                 self.engine.doc = doc;
+                self.mode = Some(Mode::File);
+                self.file_first = true;
                 self.dirty = false;
                 self.path = path.extension().is_some_and(|x| x == "desigma").then_some(path);
                 self.document(json!({}))
@@ -330,6 +498,7 @@ impl Session {
                 if self.dirty && !a.discard_changes {
                     return Err("Unsaved changes: save first, or set discard_changes=true".into());
                 }
+                self.release_lock();
                 self.engine = Engine::default();
                 self.engine.doc.name = a.name;
                 self.dirty = true;
@@ -342,6 +511,7 @@ impl Session {
                 crate::engine::write_design_doc(&path, &self.engine.doc, a.overwrite)?;
                 self.dirty = false;
                 self.path = Some(path.clone());
+                self.release_lock();
                 Ok(json!({"path": path, "saved": true}))
             }
             "desigma_export_image" => {
@@ -361,6 +531,9 @@ impl Session {
                 Ok(info)
             }
             _ => {
+                if crate::engine::EDIT_TOOLS.contains(&name) {
+                    self.ensure_lock_and_handshake(editor.as_ref())?;
+                }
                 let result = self.engine.call(name, args)?;
                 if crate::engine::EDIT_TOOLS.contains(&name) && result.get("changed").and_then(Value::as_bool) != Some(false) {
                     self.dirty = true;
@@ -394,7 +567,18 @@ impl Session {
             _ => {}
         }
         match crate::live::forward(editor, name, &args) {
-            Ok(crate::live::Reply::Ok(v)) => Ok(v),
+            Ok(crate::live::Reply::Ok(v)) => {
+                if matches!(name, "desigma_open_file" | "desigma_save_file") {
+                    if let Some(p) = args.get("path").and_then(Value::as_str) {
+                        self.record_editor_path(Path::new(p));
+                    }
+                } else if name == "desigma_get_document" {
+                    if let Some(p) = v.get("path").and_then(Value::as_str) {
+                        self.record_editor_path(Path::new(p));
+                    }
+                }
+                Ok(v)
+            }
             Ok(crate::live::Reply::ToolError(m)) => Err(m),
             Err(e) if e.starts_with("Editor") => Err(e),
             Err(e) => Err(format!("Editor did not answer: {e}")),

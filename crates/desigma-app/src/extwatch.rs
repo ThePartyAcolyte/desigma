@@ -225,3 +225,118 @@ enum Answer {
     Keep,
     Both,
 }
+
+#[derive(serde::Deserialize)]
+struct AgentLock {
+    #[allow(dead_code)]
+    path: String,
+    pid: u32,
+    #[allow(dead_code)]
+    started_at: u64,
+    heartbeat_at: u64,
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+pub(crate) fn agent_lock_path(design_path: &Path) -> PathBuf {
+    let canon = std::fs::canonicalize(design_path).unwrap_or_else(|_| design_path.to_path_buf());
+    let hash = fnv1a64(canon.to_string_lossy().as_bytes());
+    std::env::temp_dir().join("desigma-agent-locks").join(format!("{hash:016x}.json"))
+}
+
+fn is_agent_lock_alive(lock_path: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(lock_path) else { return false };
+    let Ok(lock) = serde_json::from_slice::<AgentLock>(&bytes) else { return false };
+    let now = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    if now.saturating_sub(lock.heartbeat_at) > 30 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if !Path::new(&format!("/proc/{}", lock.pid)).exists() {
+        return false;
+    }
+    true
+}
+
+impl App {
+    /// Polls the external agent lockfile (~250ms) and immediately triggers `poll_external_change`
+    /// when the lock transitions from active to released.
+    pub fn poll_agent_lock(&mut self, ctx: &Context) {
+        if self.collab.active() || self.home.is_some() || self.lib_file.is_some() {
+            self.agent_lock_active = false;
+            return;
+        }
+        let Some(path) = self.file_path.clone() else {
+            self.agent_lock_active = false;
+            return;
+        };
+        let now = Instant::now();
+        if self.agent_lock_next_check.is_some_and(|t| now < t) {
+            if self.agent_lock_active && !self.agent_lock_dismissed {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+            return;
+        }
+        self.agent_lock_next_check = Some(now + Duration::from_millis(250));
+        let locked = is_agent_lock_alive(&agent_lock_path(&path));
+        let was_locked = self.agent_lock_active;
+        self.agent_lock_active = locked;
+        if !locked {
+            self.agent_lock_dismissed = false;
+            if was_locked {
+                if let Some(w) = self.ext_watch.as_mut() {
+                    w.next_check = now;
+                }
+                self.poll_external_change(ctx);
+            }
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+}
+
+/// Foreground modal overlay blocking canvas/panel interaction while an external agent holds the lock.
+pub fn agent_lock_overlay(app: &mut App, ctx: &Context) {
+    if !app.agent_lock_active || app.agent_lock_dismissed || app.collab.active() || app.home.is_some() {
+        return;
+    }
+    let screen = ctx.content_rect();
+    const W: f32 = 340.0;
+    const H: f32 = 104.0;
+    const PAD: f32 = 20.0;
+    const BTN: f32 = 28.0;
+    let rect = Rect::from_center_size(screen.center() - Vec2::new(0.0, 24.0), Vec2::new(W, H));
+    egui::Area::new(Id::new("agent-lock-overlay"))
+        .order(Order::Foreground)
+        .fixed_pos(screen.min)
+        .interactable(true)
+        .show(ctx, |ui| {
+            ui.allocate_rect(screen, egui::Sense::click_and_drag());
+            let p = ui.painter().clone();
+            p.rect_filled(screen, 0.0, egui::Color32::from_black_alpha(120));
+            crate::widgets::elevation_shadow(&p, rect, crate::theme::MENU_RADIUS);
+            crate::widgets::menu_panel(&p, rect, crate::theme::MENU_RADIUS);
+            let msg = crate::i18n::tr("Agent is editing this design...");
+            p.text(
+                Pos2::new(rect.left() + PAD, rect.top() + PAD + 10.0),
+                Align2::LEFT_CENTER,
+                msg,
+                crate::theme::font_body_strong(),
+                crate::theme::TEXT,
+            );
+            let label = crate::i18n::tr("Unlock");
+            let bw = crate::comments::ui::button_width(&p, label) + 16.0;
+            let br = Rect::from_min_size(Pos2::new(rect.right() - PAD - bw, rect.bottom() - PAD - BTN), Vec2::new(bw, BTN));
+            if crate::comments::ui::button(ui, br, "agent-lock-unlock", label, false, true).clicked() {
+                app.agent_lock_dismissed = true;
+            }
+            crate::widgets::record(ui, "agent-lock-unlock", br);
+        });
+}

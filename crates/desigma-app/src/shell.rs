@@ -649,6 +649,7 @@ impl eframe::App for Shell {
     /// calls keep being answered; the bridge server requests a repaint for each one.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.app.now = ctx.input(|i| i.time);
+        self.app.poll_agent_lock(ctx);
         self.app.poll_external_change(ctx);
         if self.app.ext_watch.is_some() {
             // Keep polling even while nothing else asks for frames.
@@ -920,6 +921,7 @@ impl Shell {
         crate::collab::ui::join_dialog(&mut self.app, &ctx);
         crate::unsaved::dialog(&mut self.app, &ctx);
         crate::extwatch::dialog(&mut self.app, &ctx);
+        crate::extwatch::agent_lock_overlay(&mut self.app, &ctx);
         crate::aiimg::ui::settings_dialog(&mut self.app, &ctx);
         crate::aiimg::ui::prompt_dialog(&mut self.app, &ctx);
         self.toast(ui, full);

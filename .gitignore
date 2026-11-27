@@ -11,3 +11,5 @@
 
 # Private design files used for local import checks: never committed
 /reference/*.fig
+.agents/
+.one-ship/
