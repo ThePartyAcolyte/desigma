@@ -170,10 +170,7 @@ pub(super) fn section(app: &mut App, ui: &mut Ui, pane: &mut Pane, sel: &[NodeId
 
     // ---- family
     let fam_label = sum.family.clone().unwrap_or_else(|| "Mixed".to_string());
-    if let Some(f) = family_picker(ui, pane.full(0.0), &fam_label) {
-        set_style(app, sel, |s| s.font_family = f.clone());
-        app.fonts.load_for(&app.doc);
-    }
+    family_picker(app, ui, pane.full(0.0), sel, &fam_label);
     row_end(pane);
 
     // ---- weight + size
@@ -346,12 +343,178 @@ pub fn set_solid(st: &mut TextStyle, c: Color, opacity: Option<f32>) {
 }
 
 // ------------------------------------------------------------------ font family picker
-fn family_picker(ui: &mut Ui, rect: Rect, label: &str) -> Option<String> {
+/// Live-preview state while the font family picker popup is open.
+pub struct FontPreview {
+    tx: Option<crate::edit::Tx>,
+    session_snap: Option<ts::PreviewSnap>,
+    last_family: Option<String>,
+}
+
+#[derive(Clone)]
+enum PreviewFont {
+    Pending(egui::FontFamily),
+    Ready(egui::FontFamily),
+    Fallback,
+}
+
+fn begin_font_preview(app: &mut App, sel: &[NodeId]) {
+    let session_snap = if editing(app, sel) { ts::preview_snapshot(app) } else { None };
+    let tx = if session_snap.is_none() { Some(crate::edit::Tx::new()) } else { None };
+    app.props.font_preview = Some(FontPreview { tx, session_snap, last_family: None });
+}
+
+fn apply_font_preview(app: &mut App, sel: &[NodeId], family: &str) {
+    if app.read_only() {
+        return;
+    }
+    let Some(prev) = app.props.font_preview.as_mut() else { return };
+    if prev.last_family.as_deref() == Some(family) {
+        return;
+    }
+    prev.last_family = Some(family.to_string());
+    if let Some(snap) = prev.session_snap.clone() {
+        ts::preview_style(app, &snap, |s| s.font_family = family.to_string());
+    } else if let Some(tx) = prev.tx.as_mut() {
+        tx.ed.revert(&mut app.doc);
+        for id in sel {
+            if let Some(n) = tx.ed.node(&mut app.doc, *id) {
+                if let NodeKind::Text(t) = &mut n.kind {
+                    richtext::apply_all(t, |s| s.font_family = family.to_string());
+                    n.size = layout::fit_text(t, n.size);
+                }
+            }
+            layout::relayout_around(&mut app.doc, &mut tx.ed, *id);
+        }
+        app.changed();
+    }
+    app.fonts.load_for(&app.doc);
+}
+
+fn cancel_font_preview(app: &mut App) {
+    let Some(prev) = app.props.font_preview.take() else { return };
+    if let Some(snap) = &prev.session_snap {
+        ts::restore_preview(app, snap);
+    } else if let Some(tx) = prev.tx {
+        tx.cancel(&mut app.doc);
+        app.changed();
+    }
+    app.fonts.load_for(&app.doc);
+}
+
+fn commit_font_preview(app: &mut App, sel: &[NodeId], family: &str) {
+    if let Some(prev) = app.props.font_preview.take() {
+        if let Some(snap) = &prev.session_snap {
+            ts::restore_preview(app, snap);
+            set_style(app, sel, |s| s.font_family = family.to_string());
+        } else if let Some(mut tx) = prev.tx {
+            tx.ed.revert(&mut app.doc);
+            for id in sel {
+                if let Some(n) = tx.ed.node(&mut app.doc, *id) {
+                    if let NodeKind::Text(t) = &mut n.kind {
+                        richtext::apply_all(t, |s| s.font_family = family.to_string());
+                        n.size = layout::fit_text(t, n.size);
+                    }
+                }
+                layout::relayout_around(&mut app.doc, &mut tx.ed, *id);
+            }
+            app.run_tx(tx);
+        }
+        app.fonts.load_for(&app.doc);
+    } else {
+        set_style(app, sel, |s| s.font_family = family.to_string());
+        app.fonts.load_for(&app.doc);
+    }
+}
+
+/// Returns a `FontId` using `family` itself when loadable and all glyphs in `family` are
+/// present, otherwise falls back cleanly to `theme::font_menu()`.
+fn preview_font_for(ctx: &egui::Context, family: &str) -> egui::FontId {
+    if family.eq_ignore_ascii_case(theme::UI_FONT_FAMILY) {
+        return theme::font_menu();
+    }
+    let cache_id = egui::Id::new("font-preview-cache");
+    let gen = desigma_render::font_generation();
+    let cached = ctx.data(|d| {
+        d.get_temp::<(usize, std::collections::HashMap<String, PreviewFont>)>(cache_id)
+            .and_then(|(g, map)| if g == gen { map.get(family).cloned() } else { None })
+    });
+    if let Some(entry) = cached {
+        match entry {
+            PreviewFont::Ready(fam) => return egui::FontId::new(theme::FONT_SIZE_BODY, fam),
+            PreviewFont::Fallback => return theme::font_menu(),
+            PreviewFont::Pending(fam) => {
+                let font_id = egui::FontId::new(theme::FONT_SIZE_BODY, fam.clone());
+                let ok = ctx.fonts_mut(|f| {
+                    let galley = f.layout_no_wrap(family.to_string(), font_id.clone(), theme::TEXT);
+                    let glyphs = galley.rows.first().map(|r| r.glyphs.as_slice()).unwrap_or(&[]);
+                    !glyphs.is_empty() && glyphs.iter().all(|g| g.chr.is_whitespace() || (g.chr != '\u{FFFD}' && g.uv_rect.size != Vec2::ZERO))
+                });
+                let next = if ok { PreviewFont::Ready(fam) } else { PreviewFont::Fallback };
+                ctx.data_mut(|d| {
+                    if let Some((g, mut map)) = d.get_temp::<(usize, std::collections::HashMap<String, PreviewFont>)>(cache_id) {
+                        if g == gen {
+                            map.insert(family.to_string(), next.clone());
+                            d.insert_temp(cache_id, (g, map));
+                        }
+                    }
+                });
+                return match next {
+                    PreviewFont::Ready(_) => font_id,
+                    _ => theme::font_menu(),
+                };
+            }
+        }
+    }
+
+    let bundled = desigma_fonts::bundled()
+        .iter()
+        .find(|a| a.family.eq_ignore_ascii_case(family) && !a.italic)
+        .or_else(|| desigma_fonts::bundled().iter().find(|a| a.family.eq_ignore_ascii_case(family)));
+
+    let font_data = if let Some(asset) = bundled {
+        Some(egui::FontData::from_static(asset.data))
+    } else {
+        desigma_render::font_file(family, 400, false).map(egui::FontData::from_owned)
+    };
+
+    let entry = if let Some(data) = font_data {
+        let fam_name = format!("font-preview:{family}");
+        let egui_fam = egui::FontFamily::Name(fam_name.clone().into());
+        ctx.add_font(egui::epaint::text::FontInsert::new(
+            &fam_name,
+            data,
+            vec![egui::epaint::text::InsertFontFamily {
+                family: egui_fam.clone(),
+                priority: egui::epaint::text::FontPriority::Highest,
+            }],
+        ));
+        ctx.request_repaint();
+        PreviewFont::Pending(egui_fam)
+    } else {
+        PreviewFont::Fallback
+    };
+
+    ctx.data_mut(|d| {
+        let mut cache = d
+            .get_temp::<(usize, std::collections::HashMap<String, PreviewFont>)>(cache_id)
+            .filter(|(g, _)| *g == gen)
+            .unwrap_or_else(|| (gen, std::collections::HashMap::new()));
+        cache.1.insert(family.to_string(), entry);
+        d.insert_temp(cache_id, cache);
+    });
+    // Registered this frame; egui applies FontInsert on the next frame.
+    theme::font_menu()
+}
+
+fn family_picker(app: &mut App, ui: &mut Ui, rect: Rect, sel: &[NodeId], label: &str) {
     let id = ui.id().with("font-family");
     #[cfg(test)]
     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("field-rect", format!("{:?}", "font-family"))), rect));
     let open_id = id.with("open");
-    let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+    let hi_id = id.with("hi");
+    let scroll_init_id = id.with("scroll-init");
+    let orig_label_id = id.with("orig-label");
+    let mut open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
     let r = ui.interact(rect, id, Sense::click());
     let p = ui.painter();
     p.rect_filled(rect, theme::cr(theme::RADIUS_MEDIUM), theme::BG_SECONDARY);
@@ -363,26 +526,65 @@ fn family_picker(ui: &mut Ui, rect: Rect, label: &str) -> Option<String> {
     p.text(Pos2::new(rect.left() + 8.0, rect.center().y), Align2::LEFT_CENTER, shown, font, theme::TEXT);
     crate::icons::paint(p, crate::icons::Icon::ChevronDown, Pos2::new(rect.right() - 12.0, rect.center().y), 12.0, theme::ICON_SECONDARY);
     if r.clicked() {
-        ui.data_mut(|d| {
-            d.insert_temp(open_id, !open);
-            d.insert_temp(id.with("q"), String::new());
-        });
+        open = !open;
+        if open {
+            let ctx = ui.ctx().clone();
+            let families = families_cached(&ctx);
+            let init_hi = families.iter().position(|f| f.eq_ignore_ascii_case(label)).or_else(|| (!families.is_empty()).then_some(0));
+            ui.data_mut(|d| {
+                d.insert_temp(open_id, true);
+                d.insert_temp(id.with("q"), String::new());
+                d.insert_temp(id.with("focused"), false);
+                d.insert_temp(hi_id, init_hi);
+                d.insert_temp(scroll_init_id, init_hi.is_some());
+                d.insert_temp(orig_label_id, label.to_string());
+            });
+            begin_font_preview(app, sel);
+        } else {
+            ui.data_mut(|d| {
+                d.insert_temp(open_id, false);
+                d.insert_temp(id.with("focused"), false);
+            });
+            cancel_font_preview(app);
+            return;
+        }
     }
     if !open {
-        return None;
+        return;
     }
     let ctx = ui.ctx().clone();
+    let orig_label = ui.data(|d| d.get_temp::<String>(orig_label_id)).unwrap_or_else(|| label.to_string());
+    let qid = id.with("q-edit");
+    let search_focused = ctx.memory(|m| m.has_focus(qid));
+    let (down, up, pg_down, pg_up, enter, esc_key) = if !widgets::modal_active(&ctx) && search_focused {
+        ctx.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::PageDown),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+            )
+        })
+    } else {
+        (false, false, false, false, false, false)
+    };
+    let pointer_moved = ctx.input(|i| i.pointer.delta() != Vec2::ZERO);
+
     let mut picked = None;
     let mut close = false;
+    let mut preview_target: Option<String> = None;
     let pos = Pos2::new(rect.left() - 4.0, rect.bottom() + 2.0);
     let w = rect.width() + 8.0;
     let area = egui::Area::new(id.with("popup")).order(egui::Order::Foreground).fixed_pos(pos).show(&ctx, |ui| {
+        widgets::disable_if_modal(ui);
         let panel = Rect::from_min_size(pos, Vec2::new(w, 296.0));
         ui.allocate_exact_size(panel.size(), Sense::hover());
         widgets::menu_panel(ui.painter(), panel, theme::MENU_RADIUS);
         let search = Rect::from_min_size(panel.min + Vec2::new(8.0, 8.0), Vec2::new(w - 16.0, theme::FIELD_HEIGHT));
-        let mut q = ui.data(|d| d.get_temp::<String>(id.with("q"))).unwrap_or_default();
-        let qid = id.with("q-edit");
+        let old_q = ui.data(|d| d.get_temp::<String>(id.with("q"))).unwrap_or_default();
+        let mut q = old_q.clone();
         field::field_bg(ui, search, qid);
         let te = egui::TextEdit::singleline(&mut q)
             .id(qid)
@@ -398,24 +600,80 @@ fn family_picker(ui: &mut Ui, rect: Rect, label: &str) -> Option<String> {
             resp.request_focus();
             ui.data_mut(|d| d.insert_temp(id.with("focused"), true));
         }
+        let q_changed = q != old_q;
         ui.data_mut(|d| d.insert_temp(id.with("q"), q.clone()));
         let families = families_cached(&ctx);
         let needle = q.to_lowercase();
         let list: Vec<&String> = families.iter().filter(|f| needle.is_empty() || f.to_lowercase().contains(&needle)).collect();
         let body = Rect::from_min_max(panel.min + Vec2::new(0.0, 8.0 + theme::FIELD_HEIGHT + 4.0), panel.max - Vec2::new(0.0, 8.0));
         let row_h = theme::MENU_ITEM_HEIGHT;
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body));
-        child.set_clip_rect(body);
-        if resp.has_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
-            if let Some(f) = list.first() {
+
+        let mut need_scroll = ui.data(|d| d.get_temp::<bool>(scroll_init_id)).unwrap_or(false);
+        if need_scroll {
+            ui.data_mut(|d| d.insert_temp(scroll_init_id, false));
+        }
+        let mut highlight_idx = ui.data(|d| d.get_temp::<Option<usize>>(hi_id)).flatten();
+        let mut nav_moved = false;
+        if list.is_empty() {
+            highlight_idx = None;
+        } else {
+            if q_changed {
+                highlight_idx = Some(0);
+                need_scroll = true;
+            } else if let Some(idx) = highlight_idx {
+                if idx >= list.len() {
+                    highlight_idx = Some(list.len() - 1);
+                }
+            }
+            let page_step = ((body.height() / row_h).floor() as usize).saturating_sub(1).max(1);
+            if down {
+                highlight_idx = Some(highlight_idx.map_or(0, |i| (i + 1).min(list.len() - 1)));
+                need_scroll = true;
+                nav_moved = true;
+            } else if up {
+                highlight_idx = Some(highlight_idx.map_or(0, |i| i.saturating_sub(1)));
+                need_scroll = true;
+                nav_moved = true;
+            } else if pg_down {
+                highlight_idx = Some(highlight_idx.map_or(0, |i| (i + page_step).min(list.len() - 1)));
+                need_scroll = true;
+                nav_moved = true;
+            } else if pg_up {
+                highlight_idx = Some(highlight_idx.map_or(0, |i| i.saturating_sub(page_step)));
+                need_scroll = true;
+                nav_moved = true;
+            }
+        }
+        if enter {
+            if let Some(f) = highlight_idx.and_then(|idx| list.get(idx)) {
                 picked = Some((*f).clone());
             }
         }
-        egui::ScrollArea::vertical().max_height(body.height()).auto_shrink([false, false]).show_rows(&mut child, row_h, list.len(), |ui, range| {
+
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body));
+        child.set_clip_rect(body);
+        let mut hover_moved = false;
+        egui::ScrollArea::vertical().id_salt(id.with("scroll")).max_height(body.height()).auto_shrink([false, false]).show_rows(&mut child, row_h, list.len(), |ui, range| {
+            if need_scroll {
+                if let Some(idx) = highlight_idx {
+                    if !range.contains(&idx) {
+                        let target = Rect::from_min_size(Pos2::new(ui.max_rect().left(), ui.min_rect().top() + idx as f32 * row_h), Vec2::new(body.width(), row_h));
+                        ui.scroll_to_rect(target, None);
+                    }
+                }
+            }
             for i in range {
                 let (row, rr) = ui.allocate_exact_size(Vec2::new(body.width(), row_h), Sense::click());
-                let cur = list[i].eq_ignore_ascii_case(label);
-                if rr.hovered() {
+                if pointer_moved && rr.hovered() && highlight_idx != Some(i) {
+                    highlight_idx = Some(i);
+                    hover_moved = true;
+                }
+                let highlighted = highlight_idx == Some(i);
+                if need_scroll && highlighted {
+                    rr.scroll_to_me(None);
+                }
+                let cur = list[i].eq_ignore_ascii_case(&orig_label);
+                if highlighted {
                     ui.painter().rect_filled(row.shrink2(Vec2::new(theme::MENU_PILL_INSET, 0.0)), theme::cr(theme::MENU_PILL_RADIUS), theme::BG_MENU_SELECTED);
                 }
                 if cur {
@@ -427,7 +685,9 @@ fn family_picker(ui: &mut Ui, rect: Rect, label: &str) -> Option<String> {
                         theme::TEXT,
                     );
                 }
-                ui.painter().text(Pos2::new(row.left() + 36.0, row.center().y), Align2::LEFT_CENTER, list[i], theme::font_menu(), theme::TEXT);
+                let item_font = preview_font_for(&ctx, list[i]);
+                let item_shown = widgets::elide(ui.painter(), list[i], &item_font, row.width() - 48.0);
+                ui.painter().text(Pos2::new(row.left() + 36.0, row.center().y), Align2::LEFT_CENTER, item_shown, item_font, theme::TEXT);
                 if rr.clicked() {
                     picked = Some(list[i].clone());
                 }
@@ -436,19 +696,33 @@ fn family_picker(ui: &mut Ui, rect: Rect, label: &str) -> Option<String> {
         if list.is_empty() {
             ui.painter().text(body.left_top() + Vec2::new(16.0, 12.0), Align2::LEFT_CENTER, "No matching fonts", theme::font_menu(), theme::TEXT_SECONDARY);
         }
+        ui.data_mut(|d| d.insert_temp(hi_id, highlight_idx));
+        if (nav_moved || hover_moved) && picked.is_none() {
+            if let Some(f) = highlight_idx.and_then(|idx| list.get(idx)) {
+                preview_target = Some((*f).clone());
+            }
+        }
         panel
     });
-    let (pressed, ptr, esc) = ctx.input(|i| (i.pointer.any_pressed(), i.pointer.interact_pos(), i.key_pressed(egui::Key::Escape)));
-    if esc || (pressed && ptr.is_some_and(|p| !area.response.rect.contains(p) && !rect.contains(p))) || picked.is_some() {
+    if let Some(f) = preview_target {
+        apply_font_preview(app, sel, &f);
+    }
+    let (pressed, ptr, esc) = widgets::popover_dismiss_input(&ctx);
+    if esc_key || esc || (pressed && ptr.is_some_and(|p| !area.response.rect.contains(p) && !rect.contains(p))) || picked.is_some() {
         close = true;
+    }
+    if let Some(f) = picked {
+        commit_font_preview(app, sel, &f);
+    } else if close {
+        cancel_font_preview(app);
     }
     if close {
         ui.data_mut(|d| {
             d.insert_temp(open_id, false);
             d.insert_temp(id.with("focused"), false);
+            d.insert_temp(hi_id, Option::<usize>::None);
         });
     }
-    picked
 }
 
 /// Installed families, cached per font generation.

@@ -524,6 +524,63 @@ pub fn edit_text_props(app: &mut App, f: impl Fn(&mut TextProps)) {
     edit_props(app, Some((EditKind::Other, true)), |t, _, _| f(t));
 }
 
+/// Snapshot of the edited text for reversible live previews (e.g. font family picker).
+#[derive(Clone)]
+pub struct PreviewSnap {
+    pub props: TextProps,
+    pub typing: Option<TextStyle>,
+}
+
+/// Captures the current text properties and typing style of the open session.
+pub fn preview_snapshot(app: &App) -> Option<PreviewSnap> {
+    let sess = app.canvas.text.as_ref()?;
+    let (t, _) = props_of(app)?;
+    Some(PreviewSnap { props: t.clone(), typing: sess.typing.clone() })
+}
+
+/// Applies `f` from `snap` without recording an undo step.
+pub fn preview_style(app: &mut App, snap: &PreviewSnap, f: impl Fn(&mut TextStyle)) {
+    let Some(sess) = app.canvas.text.as_ref() else { return };
+    let range = sess.range();
+    let empty_text = snap.props.content.is_empty();
+    if range.is_empty() && !empty_text {
+        let caret = sess.caret;
+        let mut st = snap.typing.clone().unwrap_or_else(|| richtext::style_for_typing(&snap.props, caret));
+        f(&mut st);
+        if let Some(s) = app.canvas.text.as_mut() {
+            s.typing = Some(st);
+        }
+        return;
+    }
+    edit_props(app, None, |t, _, _| {
+        *t = snap.props.clone();
+        if empty_text {
+            richtext::apply_all(t, &f);
+        } else {
+            richtext::apply_style(t, range.clone(), &f);
+        }
+    });
+}
+
+/// Restores the open session's text properties and typing style without recording an undo step.
+pub fn restore_preview(app: &mut App, snap: &PreviewSnap) {
+    let Some(sess) = app.canvas.text.as_ref() else { return };
+    let range = sess.range();
+    let empty_text = snap.props.content.is_empty();
+    if range.is_empty() && !empty_text {
+        if let Some(s) = app.canvas.text.as_mut() {
+            s.typing = snap.typing.clone();
+        }
+        return;
+    }
+    edit_props(app, None, |t, _, _| {
+        *t = snap.props.clone();
+    });
+    if let Some(s) = app.canvas.text.as_mut() {
+        s.typing = snap.typing.clone();
+    }
+}
+
 /// Style summary of the open session's selection (for the inspector).
 pub fn session_summary(app: &App) -> Option<richtext::Summary> {
     let t = stored_of(app)?;

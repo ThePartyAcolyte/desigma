@@ -168,11 +168,7 @@ fn oneship_flush_for_agent_saves_dirty_file_and_updates_watch() {
     s.shell.app.doc.name = "UserEdited".into();
     assert!(s.app().edits_unsaved());
 
-    let res = s
-        .shell
-        .app
-        .bridge_call("oneship_flush_for_agent", serde_json::json!({ "path": path }))
-        .expect("flush succeeds");
+    let res = s.shell.app.bridge_call("oneship_flush_for_agent", serde_json::json!({ "path": path })).expect("flush succeeds");
     assert_eq!(res["flushed"], true);
     assert!(!s.app().edits_unsaved());
     let (disk_doc, _) = crate::io::load_path_noted(&path).expect("reload");

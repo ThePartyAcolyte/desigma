@@ -139,3 +139,59 @@ fn tab_in_a_text_session_nests_list_items_and_never_moves_egui_focus() {
     s.shell.raw_input_hook(&s.ctx.clone(), &mut raw);
     assert_eq!(raw.events.len(), 1);
 }
+
+#[test]
+fn font_picker_live_preview_keyboard_nav_undo_and_cancel() {
+    let mut s = Sim::with(Options { select: Some("Continue".into()), ..Options::default() });
+    let id = s.by_name("Continue");
+    let orig = text_of(&s, id).style.font_family.clone();
+    let families = desigma_render::available_families();
+    let orig_idx = families.iter().position(|f| f.eq_ignore_ascii_case(&orig)).unwrap_or(0);
+    assert!(families.len() > orig_idx + 2, "expected multiple available font families");
+    let next_1 = families[orig_idx + 1].clone();
+    let next_2 = families[orig_idx + 2].clone();
+
+    // Open picker, ArrowDown previews next_1 without creating an Undo entry, Escape restores orig.
+    let picker = s.field_rect("font-family");
+    s.click(picker.center());
+    s.key(Key::ArrowDown);
+    assert_eq!(text_of(&s, id).style.font_family, next_1);
+    assert!(!s.app().hist.can_undo(), "live preview must not push Undo entries");
+    s.key(Key::Escape);
+    assert_eq!(text_of(&s, id).style.font_family, orig, "Escape must restore original font");
+    assert!(!s.app().hist.can_undo(), "cancelling preview must leave Undo history clean");
+
+    // Re-open, ArrowDown twice -> Enter confirms list[highlight_idx] as a single Undo step.
+    s.click(picker.center());
+    s.key(Key::ArrowDown);
+    s.key(Key::ArrowDown);
+    assert_eq!(text_of(&s, id).style.font_family, next_2);
+    s.key(Key::Enter);
+    assert_eq!(text_of(&s, id).style.font_family, next_2);
+    assert!(s.app().hist.can_undo(), "confirming must record one Undo step");
+    s.cmd_key(Key::Z);
+    assert_eq!(text_of(&s, id).style.font_family, orig, "single Undo must restore original font");
+}
+
+#[test]
+fn font_picker_arrow_navigation_keeps_search_focus_and_click_outside_cancels() {
+    let mut s = Sim::with(Options { select: Some("Continue".into()), ..Options::default() });
+    let id = s.by_name("Continue");
+    let orig = text_of(&s, id).style.font_family.clone();
+    let picker = s.field_rect("font-family");
+
+    s.click(picker.center());
+    s.key(Key::ArrowDown);
+    assert_ne!(text_of(&s, id).style.font_family, orig);
+    // Search box must still have focus after ArrowDown so typing filters the list.
+    s.type_text(&orig);
+    s.key(Key::Enter);
+    assert_eq!(text_of(&s, id).style.font_family, orig);
+
+    // Clicking outside the popup cancels the live preview and restores the original font.
+    s.click(picker.center());
+    s.key(Key::ArrowDown);
+    assert_ne!(text_of(&s, id).style.font_family, orig);
+    s.click(Pos2::new(10.0, 10.0));
+    assert_eq!(text_of(&s, id).style.font_family, orig);
+}

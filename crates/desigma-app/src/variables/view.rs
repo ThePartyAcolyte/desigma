@@ -11,9 +11,9 @@ use crate::app::App;
 use crate::icons::{self, Icon};
 use crate::panels::clipped;
 use crate::theme;
+use crate::widgets;
 use crate::widgets::field;
 use crate::widgets::menu::{popup_menu, MenuItem, MenuResult};
-use crate::widgets::{self, fmt_num};
 use desigma_doc::*;
 use egui::{Align2, Color32, Context, Id, Key, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 use std::collections::HashSet;
@@ -1212,12 +1212,14 @@ pub(super) fn value_cell(app: &mut App, ui: &mut Ui, cell: Rect, v: &Variable, m
                     p.rect_stroke(op_r, theme::cr(theme::RADIUS_MEDIUM), Stroke::new(1.0, theme::BORDER_SELECTED), StrokeKind::Inside);
                 }
                 widgets::record(ui, &format!("vars-opacity:{}:{}", v.name, mode), op_r);
-                let shown = format!("{}%", fmt_num((c.a * 100.0).round()));
-                if let Some(s) = field::edit_text(ui, op_r, oid, &shown, theme::font_body(), theme::TEXT, 8.0) {
-                    if let Some(x) = field::parse_number(&s) {
-                        fr.work.set_value(&v.id, mode, VariableValue::Color(Color { a: (x / 100.0).clamp(0.0, 1.0), ..*c }));
-                    }
+                let font = theme::font_body();
+                let pct_w = widgets::text_width(ui.painter(), "%", &font);
+                let op_text_r = Rect::from_min_max(op_r.min, Pos2::new((op_r.right() - 8.0 - pct_w).max(op_r.left()), op_r.bottom()));
+                if let Some(x) = field::numeric_edit(ui, op_r, op_text_r, oid, Some((c.a * 100.0).round()), 8.0, None) {
+                    fr.work.set_value(&v.id, mode, VariableValue::Color(Color { a: (x / 100.0).clamp(0.0, 1.0), ..*c }));
                 }
+                let pct_x = op_r.right() - 8.0 - pct_w;
+                widgets::text_on_baseline(ui.painter(), pct_x, widgets::centered_baseline(op_r, &font), "%", font, theme::TEXT_SECONDARY);
             }
         }
         VariableValue::Number(n) => {
@@ -1226,10 +1228,8 @@ pub(super) fn value_cell(app: &mut App, ui: &mut Ui, cell: Rect, v: &Variable, m
             cell_chrome(ui, edit_r, eid);
             widgets::record(ui, &format!("vars-num:{}:{}", v.name, mode), edit_r);
             let text_r = Rect::from_min_max(edit_r.min + Vec2::new(8.0, 0.0), edit_r.max);
-            if let Some(s) = field::edit_text(ui, text_r, eid, &fmt_num(*n), theme::font_body(), theme::TEXT, 0.0) {
-                if let Some(x) = field::parse_number(&s) {
-                    fr.work.set_value(&v.id, mode, VariableValue::Number(x));
-                }
+            if let Some(x) = field::numeric_edit(ui, edit_r, text_r, eid, Some(*n), 0.0, None) {
+                fr.work.set_value(&v.id, mode, VariableValue::Number(x));
             }
         }
         VariableValue::String(s0) => {
@@ -1411,14 +1411,11 @@ fn run_menu(app: &mut App, ctx: &Context, fr: &mut Frame) {
                     app.vars.rename_frames = 0;
                 }
                 (VarMenuKind::Settings, 0) => {
-                    app.pick_file_async(
-                        || rfd::FileDialog::new().add_filter("Variables JSON", &["json"]).pick_file(),
-                        |app, path| app.import_variables_file(&path),
-                    );
+                    app.pick_file_async(|d| d.add_filter("Variables JSON", &["json"]).pick_file(), |app, path| app.import_variables_file(&path));
                 }
                 (VarMenuKind::Settings, _) => {
                     app.pick_file_async(
-                        || rfd::FileDialog::new().add_filter("Variables JSON", &["json"]).set_file_name("variables.json").save_file(),
+                        |d| d.add_filter("Variables JSON", &["json"]).set_file_name("variables.json").save_file(),
                         |app, path| app.export_variables_file(&path),
                     );
                 }
@@ -1496,6 +1493,7 @@ fn run_cell_picker(app: &mut App, ctx: &Context) {
     let pos = Pos2::new(pk.anchor.left().min(screen.right() - size.x - 8.0), (pk.anchor.bottom() + 6.0).min(screen.bottom() - size.y - 8.0));
     let mut changed = false;
     let area = egui::Area::new(Id::new("vars-color-picker")).order(Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+        widgets::disable_if_modal(ui);
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         widgets::menu_panel(ui.painter(), rect, theme::MENU_RADIUS);
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink(8.0)), |ui| {
@@ -1511,7 +1509,7 @@ fn run_cell_picker(app: &mut App, ctx: &Context) {
         }
         app.changed();
     }
-    let (pressed, ptr, esc) = ctx.input(|i| (i.pointer.any_pressed(), i.pointer.interact_pos(), i.key_pressed(Key::Escape)));
+    let (pressed, ptr, esc) = widgets::popover_dismiss_input(ctx);
     let outside = pressed && ptr.is_some_and(|p| !area.inner.contains(p) && !pk.anchor.contains(p));
     if outside || esc {
         app.finish_cell_picker(pk);
